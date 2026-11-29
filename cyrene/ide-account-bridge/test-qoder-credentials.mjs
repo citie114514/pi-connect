@@ -136,6 +136,70 @@ const noEnv = async () => undefined
   check('the following resolve uses the cache again', app.reads === readsAfterInvalidate, `reads=${app.reads}`)
 }
 
+// --- 7. A rejected credential is never served from cache after a failed re-read ---
+{
+  // The shim invalidates with `{ rejected: true }` when the upstream answers
+  // `sign-in-expired`. That token is known bad: if the user signed out and the
+  // re-read finds nothing, answering with it just reproduces the same failure.
+  const app = reader(usable('token-rejected'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true })
+  app.mode = 'undefined'
+  const result = await cache.resolve()
+
+  check('a rejected credential is not reused after a failed re-read', result === undefined, result?.token)
+}
+
+// --- 8. A soft invalidation still keeps the credential (the account-switch path) ---
+{
+  const app = reader(usable('token-soft'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()
+  cache.invalidate() // catalog refresh: no rejection
+  app.mode = 'undefined'
+  const result = await cache.resolve()
+
+  check('a soft invalidation keeps the credential after a failed re-read', result?.token === 'token-soft', result?.token)
+}
+
+// --- 9. After a rejection, a successful re-read still takes the new credential ---
+{
+  const app = reader(usable('token-stale'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true })
+  app.value = usable('token-replaced')
+  const result = await cache.resolve()
+
+  check('a rejection followed by a successful re-read takes the replacement', result?.token === 'token-replaced', result?.token)
+}
+
+// --- 10. The rejection flag does not leak into a later soft invalidation ---
+{
+  const app = reader(usable('token-persist'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true })
+  app.mode = 'undefined'
+  await cache.resolve() // consumes the rejection: answers undefined
+
+  // The credential is gone now, so re-establish one and check a soft
+  // invalidation is not treated as a rejection.
+  app.mode = 'value'
+  app.value = usable('token-again')
+  await cache.resolve()
+
+  cache.invalidate() // soft
+  app.mode = 'undefined'
+  const result = await cache.resolve()
+  check('a later soft invalidation is not tainted by the earlier rejection', result?.token === 'token-again', result?.token)
+}
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} failure(s):`)
   for (const failure of failures) console.error(`  ✗ ${failure}`)

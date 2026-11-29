@@ -48,6 +48,10 @@ export class CredentialCache {
      * re-read, this is the "and do not short-circuit on the cache" part.
      */
     this.forceReread = false
+    /** Whether the re-read in flight may fall back to `cached` if it finds nothing. */
+    this.allowCachedFallback = false
+    /** Whether the pending invalidation came from an upstream rejection. */
+    this.rejected = false
     /** How many times the underlying store was actually read; asserted in tests. */
     this.reads = 0
     /** How many times a PAT was exchanged for a job token. */
@@ -77,6 +81,11 @@ export class CredentialCache {
     if (this.invalid) {
       this.invalid = false
       this.forceReread = true
+      // `rejected` means the upstream already refused this credential, so a
+      // re-read that finds nothing must NOT fall back to it — see the note on
+      // `invalidate`.
+      this.allowCachedFallback = !this.rejected
+      this.rejected = false
     }
     // The two sources expire on different clocks: an app credential by the
     // `expired` flag its own store computed, an env PAT by the wall clock on
@@ -108,14 +117,17 @@ export class CredentialCache {
     }
     if (credential === undefined) {
       this.forceReread = false
-      // Re-read failed. If the previous credential is still usable, keep it:
-      // an invalidation is a request to look again, not a promise that the
-      // replacement will be found.
-      if (isCredentialUsable(this.cached)) return this.cached
+      // Re-read failed. Whether the previous credential may still serve depends
+      // on why we re-read: a soft invalidation (catalog refresh looking for an
+      // account switch) must keep it, an upstream rejection must not.
+      const mayFallBack = this.allowCachedFallback
+      this.allowCachedFallback = false
+      if (mayFallBack && isCredentialUsable(this.cached)) return this.cached
       this.cached = undefined
       return undefined
     }
     this.forceReread = false
+    this.allowCachedFallback = false
     if (credential.source === 'env-pat') {
       if (this.exchangePat === undefined) {
         // No exchange available: the raw PAT is still better than nothing, and
@@ -138,13 +150,25 @@ export class CredentialCache {
   }
 
   /**
-   * Invalidate the cached credential after an upstream sign-in rejection.
+   * Ask for the cached credential to be re-read on the next `resolve`.
    *
-   * The next `resolve` re-reads the app's store, so a re-sign-in is picked up
-   * without a restart. Called from the shim when the upstream answers with a
-   * sign-in failure.
+   * Two callers mean two different things, and they must not share one policy:
+   *
+   *  - **`rejected` (the shim, after the upstream answered with a sign-in
+   *    failure)** — the credential in hand is known bad. The next `resolve`
+   *    must not fall back to it; if the re-read finds nothing the region is
+   *    signed out, and answering with the rejected token only reproduces the
+   *    same failure.
+   *  - **soft (a catalog refresh, which re-reads to notice an account switch)**
+   *    — the credential is presumed fine and we merely want to check for a
+   *    newer one. A re-read that fails (DPAPI helper hiccup, store briefly
+   *    unreadable) must leave the working credential serving, or a transient
+   *    lookup failure turns into a 401 storm.
+   *
+   * @param options.rejected - `true` when the upstream rejected this credential.
    */
-  invalidate() {
+  invalidate({ rejected = false } = {}) {
     this.invalid = true
+    this.rejected = rejected
   }
 }
