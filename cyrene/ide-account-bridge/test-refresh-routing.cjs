@@ -823,6 +823,58 @@ const directoryResponse = (...names) => ({
     }
   }
 
+  // -----------------------------------------------------------------
+  console.log('\n[15] Trae：远程目录不可用时的 SOLO fallback 不得暴露内部模型')
+
+  {
+    // The remote directory is normally the allowlist: mergeTraeModelSources
+    // only keeps SOLO entries the remote side also lists, which is what keeps
+    // search_agent_* and paygo out of /v1/models. Without the remote side there
+    // is nothing to intersect with, so the fallback has to apply the exclusion.
+    const { isAgentInternalModel, mergeTraeModelSources } = await import('./src/trae/lib/trae-core.js')
+
+    check('search_agent_* 被识别为内部模型', () =>
+      assert.strictEqual(isAgentInternalModel({ id: 'search_agent_web', name: 'Search Agent Web' }), true))
+    check('paygo 变体被识别为内部模型', () =>
+      assert.strictEqual(isAgentInternalModel({ id: 'glm-5.3-paygo', name: 'GLM 5.3 PayGo' }), true))
+    check('普通模型不被误伤', () =>
+      assert.strictEqual(isAgentInternalModel({ id: 'glm-5.3', name: 'GLM 5.3' }), false))
+    check('名字里含 agent 但不是 search_agent_ 前缀的不误伤', () =>
+      assert.strictEqual(isAgentInternalModel({ id: 'agentic-coder', name: 'Agentic Coder' }), false))
+
+    // And the merge itself still drops remote rows with no wire match, which is
+    // the property the fallback is a substitute for.
+    const merged = mergeTraeModelSources(
+      [{ id: 'search_agent_web', name: 'Search Agent Web' }, { id: 'glm-5.3', name: 'GLM 5.3' }],
+      [{ id: 'glm-5.3', name: 'GLM 5.3' }],
+    )
+    check('正常合并会丢弃没有 wire 匹配的远程行', () =>
+      assert.deepStrictEqual(merged.map((m) => m.id), ['glm-5.3']))
+
+    // End-to-end through the real fallback branch.
+    {
+      const { RegionStack } = await import('./src/trae/runtime.js')
+      const stack = new RegionStack('cn', { warn() {} }, undefined, undefined, 0)
+      stack.ensureShim = async () => ({})
+      stack.remoteCatalog = { fetchModels: async () => { throw new Error('remote down') } }
+      stack.upstream = {
+        fetchModelsDetailed: async () => ({
+          models: [
+            { id: 'search_agent_web', name: 'Search Agent Web' },
+            { id: 'glm-5.3-paygo', name: 'GLM 5.3 PayGo' },
+            { id: 'glm-5.3', name: 'GLM 5.3' },
+          ],
+          failures: [],
+        }),
+      }
+      const outcome = await stack.discoverModels()
+      const ids = outcome.models.map((m) => m.id)
+      check('fallback 保留了真实模型', () => assert.ok(ids.includes('glm-5.3'), ids.join(',')))
+      check('fallback 排除了 search_agent_*', () => assert.ok(!ids.includes('search_agent_web'), ids.join(',')))
+      check('fallback 排除了 paygo 变体', () => assert.ok(!ids.includes('glm-5.3-paygo'), ids.join(',')))
+    }
+  }
+
   console.log(`\n${failures === 0 ? 'PASS  刷新路由与目录完整性符合预期' : `FAIL  ${failures} 项断言失败`}`)
   process.exit(failures === 0 ? 0 : 1)
 })().catch((error) => {

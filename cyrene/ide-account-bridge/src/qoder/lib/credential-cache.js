@@ -41,6 +41,13 @@ export class CredentialCache {
      * and every request 401s until DSH is restarted.
      */
     this.invalid = false
+    /**
+     * Set for exactly one `resolve` after an invalidation, so the re-read
+     * happens even though `cached` still looks usable. Separate from `invalid`
+     * because the two have different lifetimes: `invalid` is the request to
+     * re-read, this is the "and do not short-circuit on the cache" part.
+     */
+    this.forceReread = false
     /** How many times the underlying store was actually read; asserted in tests. */
     this.reads = 0
     /** How many times a PAT was exchanged for a job token. */
@@ -59,25 +66,56 @@ export class CredentialCache {
   async resolve() {
     // A request was rejected with a sign-in failure; force a re-read so a
     // freshly re-signed-in app is picked up without a DSH restart.
+    //
+    // The cached credential is NOT discarded up front. Clearing it here meant a
+    // re-read that failed (the DPAPI helper hiccuping, the app's store briefly
+    // unreadable) destroyed a token that was still valid and still usable, and
+    // every later request failed with 401 until the lookup recovered. Keeping
+    // it until a replacement is actually in hand makes the invalidation
+    // best-effort: a successful re-read replaces it, a failed one leaves the
+    // previous credential serving.
     if (this.invalid) {
       this.invalid = false
-      this.cached = undefined
+      this.forceReread = true
     }
     // The two sources expire on different clocks: an app credential by the
     // `expired` flag its own store computed, an env PAT by the wall clock on
     // the job token it was exchanged for.
-    if (isCredentialUsable(this.cached)) return this.cached
+    if (!this.forceReread && isCredentialUsable(this.cached)) return this.cached
 
     this.reads += 1
     // Both readers may be async: `loadCredential` spawns a helper process, so
     // it returns a promise. Missing the await here would make `fromApp` a
     // always-truthy promise and quietly bypass the env fallback.
-    const fromApp = await this.loadApp()
-    const credential = fromApp ?? (await this.loadEnv())
+    //
+    // A reader that *throws* is the same situation as one that answers nothing:
+    // the lookup failed, which says nothing about the credential already in
+    // hand. Falling through to the env source (and then to the cache) is what
+    // keeps a transient helper failure from turning into a 401 storm.
+    let fromApp
+    try {
+      fromApp = await this.loadApp()
+    } catch {
+      fromApp = undefined
+    }
+    let credential = fromApp
     if (credential === undefined) {
+      try {
+        credential = await this.loadEnv()
+      } catch {
+        credential = undefined
+      }
+    }
+    if (credential === undefined) {
+      this.forceReread = false
+      // Re-read failed. If the previous credential is still usable, keep it:
+      // an invalidation is a request to look again, not a promise that the
+      // replacement will be found.
+      if (isCredentialUsable(this.cached)) return this.cached
       this.cached = undefined
       return undefined
     }
+    this.forceReread = false
     if (credential.source === 'env-pat') {
       if (this.exchangePat === undefined) {
         // No exchange available: the raw PAT is still better than nothing, and

@@ -210,6 +210,27 @@ function mergeTraeModelSources(remote, wire) {
 	return result;
 }
 /**
+* Whether a SOLO roster entry is agent-internal and must never be published.
+*
+* The remote directory is normally the allowlist: `mergeTraeModelSources` only
+* keeps SOLO entries the remote side also lists, and that is what keeps
+* `search_agent_*` and the paygo variants out of `/v1/models` (see the note on
+* `fetchModels`). A caller that has to fall back to the raw SOLO roster — which
+* happens when the remote directory is unavailable — loses that intersection
+* and has to apply the same exclusion itself.
+*
+* The patterns are deliberately narrow: they name the two families the upstream
+* comment identifies as internal. A broader guess (for example "anything with
+* `agent` in it") would hide real models, which is a worse failure than showing
+* an extra one.
+*/
+function isAgentInternalModel(model) {
+	const id = typeof model?.id === "string" ? model.id.trim().toLowerCase() : "";
+	const name = typeof model?.name === "string" ? model.name.trim().toLowerCase() : "";
+	const looksInternal = (value) => value.startsWith("search_agent_") || value.includes("paygo");
+	return looksInternal(id) || looksInternal(name);
+}
+/**
 * Apply the saved local budget. Trae advertises two windows per model (dev and
 * Max), so the budget may only switch a model to its own advertised Max value —
 * never to a fabricated number. Everything else keeps the dev window.
@@ -3967,6 +3988,7 @@ export {
   FALLBACK_TRAE_MODELS_AI,
   fallbackModelsFor,
   identityHeaders,
+  isAgentInternalModel,
   legacyTraeOwnAuthPath,
   mergeTraeModelSources,
   normalizeTraeCredential,

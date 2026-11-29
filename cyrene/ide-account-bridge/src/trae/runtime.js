@@ -28,6 +28,7 @@ import {
   createTraeShim,
   setTraeOwnDir,
   fallbackModelsFor,
+  isAgentInternalModel,
   mergeTraeModelSources,
   refreshTraeCredential,
   regionOfCredential,
@@ -436,7 +437,21 @@ class RegionStack {
     const merged = mergeTraeModelSources(remoteResult.models, soloResult.models);
     if (merged.length === 0 && soloResult.models.length > 0) {
       failures.push("remote: unavailable; serving the SOLO roster without the remote skeleton");
-      for (const model of soloResult.models) {
+      // The remote skeleton is also the *allowlist*. `fetchModels` documents
+      // that the SOLO roster carries agent-internal entries (`search_agent_*`
+      // and the paygo variants) that must never surface — normally the merge
+      // drops them because the remote directory does not list them. Without
+      // the remote side there is nothing to intersect with, so the same
+      // exclusion has to be applied explicitly here; otherwise `/v1/models`
+      // would advertise internal models during this fallback and a user could
+      // select one.
+      const publicSoloModels = soloResult.models.filter((model) => !isAgentInternalModel(model));
+      if (publicSoloModels.length < soloResult.models.length) {
+        failures.push(
+          `remote: dropped ${soloResult.models.length - publicSoloModels.length} agent-internal model(s) from the fallback roster`,
+        );
+      }
+      for (const model of publicSoloModels) {
         merged.push({
           id: model.id,
           name: model.name,
