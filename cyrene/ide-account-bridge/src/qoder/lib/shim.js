@@ -43,20 +43,26 @@ function originIsLoopback(origin) {
  * The `Retry-After` a retryable failure should advertise, or `undefined`.
  *
  * The gateway's queue hint (`error.retryAfterSeconds`, set by `QueueRejection`)
- * is honoured as given, clamped to {@link RETRY_AFTER_MAX_SECONDS}. The host
- * parses an HTTP `Retry-After` and waits it out, capped at 20 000 ms — so a
- * hint larger than that would be believed-but-clamped anyway, and advertising
- * the clamped number keeps both sides sleeping the same amount. A hint of zero
- * or a non-numeric one answers `undefined`, because "retry immediately" is what
- * the caller already does on any 503.
+ * is passed through **as given**. It used to be clamped to 20 seconds on the
+ * theory that the host caps `Retry-After` at 20 000 ms anyway, so advertising
+ * the clamped value would keep both sides in step.
+ *
+ * That reasoning breaks in exactly the case this header exists for. When the
+ * gateway asks for 90 seconds, the plugin's own wait loop now ends the turn
+ * (it refuses to sleep less than the hint), so the host is the one scheduling
+ * the retry — and it schedules it from this header. Advertising 20 makes the
+ * host re-submit at 20 seconds, well before the gateway's own deadline, which
+ * is the early re-submission that keeps a queue occupied in the first place.
+ *
+ * A cap is only safe if the host is known to apply the same cap; that is not
+ * something this plugin can verify. So it reports the real number and lets the
+ * host decide. A hint of zero or a non-numeric one answers `undefined`, because
+ * "retry immediately" is what the caller already does on any 503.
  */
-const RETRY_AFTER_MAX_SECONDS = 20
-
 function retryAfterHeader(error) {
   const seconds = Number(error?.retryAfterSeconds)
   if (!Number.isFinite(seconds) || seconds <= 0) return undefined
-  const clamped = Math.min(Math.max(Math.ceil(seconds), 1), RETRY_AFTER_MAX_SECONDS)
-  return { 'Retry-After': String(clamped) }
+  return { 'Retry-After': String(Math.max(Math.ceil(seconds), 1)) }
 }
 
 /**
@@ -352,11 +358,11 @@ export function createQoderShim(options) {
         invalidateCredential?.()
       }
       if (error?.retryable === true) {
-        // The queue hint travels as a header as well as in the body: the host
-        // honours an HTTP `Retry-After` (capped at 20 s), and the plugin's own
-        // queue wait may already be spent — handing the number over costs
-        // nothing and lets the host's retry land inside the queue window
-        // instead of on a blind backoff.
+        // The queue hint travels as a header as well as in the body. This is
+        // the path a long hint takes: the plugin's own wait loop ends the turn
+        // rather than sleep less than the gateway asked, so the host is what
+        // schedules the retry — and it does so from this header. Passing the
+        // hint through unchanged is what keeps that retry from landing early.
         writeError(res, 503, 'rate_limit', String(error?.message ?? error), retryAfterHeader(error))
         return
       }

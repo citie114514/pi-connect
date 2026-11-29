@@ -781,6 +781,48 @@ const directoryResponse = (...names) => ({
     }
   }
 
+  // -----------------------------------------------------------------
+  console.log('\n[14] Qoder：503 的 Retry-After 不得短于上游给的长 hint')
+
+  {
+    // The queue ladder ends the turn when the hint exceeds one sleep. The host
+    // then schedules the retry from this header, so shortening it here would
+    // re-create the early re-submission the ladder just refused to make.
+    for (const seconds of [30, 90, 300]) {
+      const shim = qoderShim.createQoderShim({
+        region: { id: 'qoder-cn', displayName: 'Qoder CN' },
+        resolveCredential: async () => ({ userID: 'u1' }),
+        resolveModels: () => [{ id: 'm1', key: 'k1' }],
+        resolveUpstreamKey: (id) => (id === 'm1' ? 'k1' : undefined),
+        resolveAlwaysThinking: () => false,
+        resolveEnabledIds: () => [],
+        invalidateCredential: () => {},
+        logger: { warn() {}, info() {}, error() {} },
+        refreshCatalog: async () => {},
+        secret: 'test-secret',
+        preferredPort: 0,
+        runChat: async function* () {
+          const error = new Error('Qoder is busy — the request was queued')
+          error.retryable = true
+          error.retryAfterSeconds = seconds
+          throw error
+        },
+      })
+      await shim.ready
+      const res = await fetch(`${shim.baseUrl()}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test-secret', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }] }),
+      })
+      void res.body?.cancel?.()
+      const header = res.headers.get('retry-after')
+      check(`hint ${seconds}s 时状态为 503`, () => assert.strictEqual(res.status, 503))
+      check(`hint ${seconds}s 原样传给宿主（不封顶 20s）`, () =>
+        assert.strictEqual(Number(header), seconds, `实际 Retry-After: ${header}`))
+      await shim.close()
+    }
+  }
+
   console.log(`\n${failures === 0 ? 'PASS  刷新路由与目录完整性符合预期' : `FAIL  ${failures} 项断言失败`}`)
   process.exit(failures === 0 ? 0 : 1)
 })().catch((error) => {
