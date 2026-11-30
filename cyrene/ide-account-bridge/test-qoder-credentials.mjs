@@ -320,6 +320,64 @@ const noEnv = async () => undefined
   check('a successful exchange replaces the refused credential', after?.token === 'exchanged-token', after?.token)
 }
 
+// --- 15. A re-read that returns the refused token must not be served ---
+{
+  // The desktop store is only rewritten when the app next saves its session, so
+  // right after a server-side revocation it still holds the dead token. A
+  // re-read that hands it back must not resurrect it.
+  const app = reader(usable('token-revoked'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true })
+  // app.value is unchanged: the store still holds the same token.
+  const result = await cache.resolve()
+
+  check('a re-read of the refused token is not served', result === undefined, result?.token)
+}
+
+// --- 16. A refused app token falls through to a usable PAT ---
+{
+  const app = reader(usable('token-revoked'))
+  let exchanged = false
+  const cache = new CredentialCache({
+    loadApp: app.load,
+    loadEnv: async () => ({ source: 'env-pat', token: 'good-pat' }),
+    exchangePat: async () => {
+      exchanged = true
+      return { token: 'exchanged', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 }
+    },
+  })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true })
+  const result = await cache.resolve()
+
+  check('the refused app token falls through to the PAT', () => exchanged === true, 'PAT exchange never ran')
+  check('the PAT-derived credential is returned', result?.token === 'exchanged', result?.token)
+}
+
+// --- 17. A refused PAT is not exchanged again ---
+{
+  const app = reader(undefined)
+  let attempts = 0
+  const cache = new CredentialCache({
+    loadApp: app.load,
+    loadEnv: async () => ({ source: 'env-pat', token: 'bad-pat' }),
+    exchangePat: async () => {
+      attempts += 1
+      return { token: 'bad-pat', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 }
+    },
+  })
+
+  await cache.resolve()          // caches 'bad-pat'
+  cache.invalidate({ rejected: true })
+  const result = await cache.resolve()
+
+  check('a refused PAT is not served again', result === undefined, result?.token)
+  check('a refused PAT is not re-exchanged', () => attempts === 1, `attempts=${attempts}`)
+}
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} failure(s):`)
   for (const failure of failures) console.error(`  ✗ ${failure}`)

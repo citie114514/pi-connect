@@ -146,6 +146,30 @@ export class CredentialCache {
       this.cached = undefined
       return undefined
     }
+    // A re-read can hand back the very token the upstream just refused: the
+    // desktop store is only rewritten when the app next saves its session, so
+    // for a while after a server-side revocation it still holds the dead token.
+    // Returning it here would send it again and, worse, skip the PAT fallback
+    // that a `undefined` result would have reached.
+    if (credential.token === this.rejectedToken) {
+      if (credential.source === 'env-pat') {
+        // The PAT itself is what was refused; do not exchange it again.
+        this.cached = undefined
+        return undefined
+      }
+      // Fall through to the env source as if the app copy were absent.
+      let envCredential
+      try {
+        envCredential = await this.loadEnv()
+      } catch {
+        envCredential = undefined
+      }
+      if (envCredential === undefined || envCredential.token === this.rejectedToken) {
+        this.cached = undefined
+        return undefined
+      }
+      credential = envCredential
+    }
     if (credential.source === 'env-pat') {
       if (this.exchangePat === undefined) {
         // No exchange available: the raw PAT is still better than nothing, and
