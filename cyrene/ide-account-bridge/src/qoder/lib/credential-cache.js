@@ -34,24 +34,37 @@ export class CredentialCache {
      */
     this.cached = undefined
     /**
-     * Set when a request is rejected with a sign-in failure, so the next
-     * `resolve` forces a re-read from disk. Without this, a cached app
-     * credential whose token has expired stays cached for the process's life —
-     * its `expired` flag was computed when it was read, not at request time —
-     * and every request 401s until DSH is restarted.
+     * The exact token value the upstream refused, or `undefined`.
+     *
+     * Stored as a VALUE rather than as a consumable flag, because the flag shape
+     * produced three separate faults:
+     *
+     *  1. a soft invalidation (the catalog refresh, which re-reads to notice an
+     *     account switch) overwrote a rejection that had not been acted on yet;
+     *  2. two overlapping resolves — a background catalog refresh and the chat
+     *     request that follows it — consumed one shared one-shot fallback
+     *     policy, so whichever finished first decided for the other;
+     *  3. the PAT path cleared the flag before the exchange completed, so a
+     *     failed exchange left the rejected token servable again.
+     *
+     * A value has none of those properties: rejecting the same token twice is
+     * idempotent, concurrent readers all reach the same answer, and nothing
+     * "consumes" it. It is deliberately never cleared on its own — only a
+     * credential with a *different* token becomes reusable, which is exactly the
+     * re-sign-in case. (If the store still holds the refused token, the region
+     * stays signed out, which is the honest answer.)
      */
-    this.invalid = false
+    this.rejectedToken = undefined
     /**
-     * Set for exactly one `resolve` after an invalidation, so the re-read
-     * happens even though `cached` still looks usable. Separate from `invalid`
-     * because the two have different lifetimes: `invalid` is the request to
-     * re-read, this is the "and do not short-circuit on the cache" part.
+     * The in-flight resolve, shared by concurrent callers.
+     *
+     * A catalog refresh and a chat request can overlap; without this they each
+     * run their own read, and a transient lookup failure in one could clear the
+     * cache the other was about to use.
      */
-    this.forceReread = false
-    /** Whether the re-read in flight may fall back to `cached` if it finds nothing. */
-    this.allowCachedFallback = false
-    /** Whether the pending invalidation came from an upstream rejection. */
-    this.rejected = false
+    this.pending = undefined
+    /** A soft invalidation asked for a fresh look at the store. */
+    this.needsReread = false
     /** How many times the underlying store was actually read; asserted in tests. */
     this.reads = 0
     /** How many times a PAT was exchanged for a job token. */
@@ -59,38 +72,47 @@ export class CredentialCache {
   }
 
   /**
+   * Usable, and not the credential the upstream already refused.
+   *
+   * This one predicate replaces the `allowCachedFallback` / `rejected` pair.
+   * Both invalidation kinds end up here: a soft one leaves `rejectedToken`
+   * alone (so the cached credential stays reusable), a rejection points it at
+   * the cached token (so it does not).
+   */
+  #isReusable(credential) {
+    if (credential === undefined) return false
+    if (!isCredentialUsable(credential)) return false
+    return credential.token !== this.rejectedToken
+  }
+
+  /**
    * Resolve the credential to use for a request.
    *
-   * A cached value is reused while it is still usable (see
-   * `isCredentialUsable`); otherwise the app store is read, falling back to a
-   * PAT, and a PAT is exchanged once for a job token.
+   * A cached value is reused while it is still usable and not refused; otherwise
+   * the app store is read, falling back to a PAT, and a PAT is exchanged once
+   * for a job token.
    *
-   * @returns the credential, or `undefined` when this machine has no sign-in.
+   * @returns the credential, or `undefined` when this machine has no usable sign-in.
    */
   async resolve() {
-    // A request was rejected with a sign-in failure; force a re-read so a
-    // freshly re-signed-in app is picked up without a DSH restart.
-    //
-    // The cached credential is NOT discarded up front. Clearing it here meant a
-    // re-read that failed (the DPAPI helper hiccuping, the app's store briefly
-    // unreadable) destroyed a token that was still valid and still usable, and
-    // every later request failed with 401 until the lookup recovered. Keeping
-    // it until a replacement is actually in hand makes the invalidation
-    // best-effort: a successful re-read replaces it, a failed one leaves the
-    // previous credential serving.
-    if (this.invalid) {
-      this.invalid = false
-      this.forceReread = true
-      // `rejected` means the upstream already refused this credential, so a
-      // re-read that finds nothing must NOT fall back to it — see the note on
-      // `invalidate`.
-      this.allowCachedFallback = !this.rejected
-      this.rejected = false
-    }
+    // Single-flight. Two callers arriving during one read must share its
+    // outcome rather than each running (and each consuming) their own.
+    if (this.pending !== undefined) return this.pending
+    const flight = this.#resolve().finally(() => {
+      if (this.pending === flight) this.pending = undefined
+    })
+    this.pending = flight
+    return flight
+  }
+
+  async #resolve() {
+    // Read once: a flag set *during* this flight must survive for the next one.
+    const reread = this.needsReread
+    this.needsReread = false
     // The two sources expire on different clocks: an app credential by the
     // `expired` flag its own store computed, an env PAT by the wall clock on
     // the job token it was exchanged for.
-    if (!this.forceReread && isCredentialUsable(this.cached)) return this.cached
+    if (!reread && this.#isReusable(this.cached)) return this.cached
 
     this.reads += 1
     // Both readers may be async: `loadCredential` spawns a helper process, so
@@ -116,18 +138,14 @@ export class CredentialCache {
       }
     }
     if (credential === undefined) {
-      this.forceReread = false
-      // Re-read failed. Whether the previous credential may still serve depends
-      // on why we re-read: a soft invalidation (catalog refresh looking for an
-      // account switch) must keep it, an upstream rejection must not.
-      const mayFallBack = this.allowCachedFallback
-      this.allowCachedFallback = false
-      if (mayFallBack && isCredentialUsable(this.cached)) return this.cached
+      // Lookup failed or found nothing. The previous credential may still serve
+      // — but only if the upstream has not refused it. `#isReusable` is what
+      // distinguishes "a soft re-read that came up empty" (keep serving) from
+      // "the token the gateway rejected" (must not).
+      if (this.#isReusable(this.cached)) return this.cached
       this.cached = undefined
       return undefined
     }
-    this.forceReread = false
-    this.allowCachedFallback = false
     if (credential.source === 'env-pat') {
       if (this.exchangePat === undefined) {
         // No exchange available: the raw PAT is still better than nothing, and
@@ -136,6 +154,10 @@ export class CredentialCache {
         return credential
       }
       this.exchanges += 1
+      // `cached` is only replaced once the exchange actually succeeded. A throw
+      // here leaves the previous (possibly refused) credential in place, and
+      // `#isReusable` keeps refusing it — so a failed exchange can never
+      // resurrect the rejected token.
       const exchanged = await this.exchangePat(credential)
       this.cached = {
         ...credential,
@@ -155,20 +177,24 @@ export class CredentialCache {
    * Two callers mean two different things, and they must not share one policy:
    *
    *  - **`rejected` (the shim, after the upstream answered with a sign-in
-   *    failure)** — the credential in hand is known bad. The next `resolve`
-   *    must not fall back to it; if the re-read finds nothing the region is
-   *    signed out, and answering with the rejected token only reproduces the
-   *    same failure.
+   *    failure)** — the credential in hand is known bad. Point `rejectedToken`
+   *    at it so nothing can fall back to it.
    *  - **soft (a catalog refresh, which re-reads to notice an account switch)**
    *    — the credential is presumed fine and we merely want to check for a
    *    newer one. A re-read that fails (DPAPI helper hiccup, store briefly
    *    unreadable) must leave the working credential serving, or a transient
    *    lookup failure turns into a 401 storm.
    *
+   * The two are independent because the rejection is a value, not a flag: a
+   * soft invalidation cannot overwrite it, and it cannot be consumed by an
+   * unrelated resolve.
+   *
    * @param options.rejected - `true` when the upstream rejected this credential.
    */
   invalidate({ rejected = false } = {}) {
-    this.invalid = true
-    this.rejected = rejected
+    this.needsReread = true
+    if (rejected && this.cached !== undefined) {
+      this.rejectedToken = this.cached.token
+    }
   }
 }

@@ -20,6 +20,19 @@ let passed = 0
 const failures = []
 
 function check(name, condition, detail) {
+  // Callers pass either a boolean or a thunk. A thunk is what lets an assertion
+  // throw (so a bad comparison reports the actual value) — and a thunk that
+  // returns normally has passed, even though its return value is undefined.
+  // Accepting only a boolean made every thunk truthy and every assertion pass.
+  if (typeof condition === 'function') {
+    try {
+      condition()
+      passed += 1
+    } catch (error) {
+      failures.push(`${name} — ${error.message}`)
+    }
+    return
+  }
   if (condition) {
     passed += 1
     return
@@ -198,6 +211,113 @@ const noEnv = async () => undefined
   app.mode = 'undefined'
   const result = await cache.resolve()
   check('a later soft invalidation is not tainted by the earlier rejection', result?.token === 'token-again', result?.token)
+}
+
+// --- 11. A soft invalidation must not clear a pending rejection ---
+{
+  // Fault: a catalog refresh calls invalidate() with no `rejected`, and the old
+  // flag shape let that assignment reset a rejection the upstream had already
+  // issued but no `resolve()` had consumed yet.
+  const app = reader(usable('token-refused'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true }) // upstream refused it
+  cache.invalidate()                    // catalog refresh, soft, before any resolve
+  app.mode = 'undefined'
+  const result = await cache.resolve()
+
+  check('a soft invalidation does not clear a pending rejection', result === undefined, result?.token)
+}
+
+// --- 12. Two overlapping resolves share one read (catalog refresh + chat) ---
+{
+  // Fault: a background catalog refresh and the chat request that follows it
+  // each ran their own read. With a cold cache both enter the reader, and the
+  // one that finishes second can overwrite (or clear) what the first cached.
+  let release
+  const gate = new Promise((r) => { release = r })
+  let reads = 0
+  const cache = new CredentialCache({
+    loadApp: async () => {
+      reads += 1
+      await gate
+      return usable('token-shared')
+    },
+    loadEnv: noEnv,
+  })
+
+  const a = cache.resolve()
+  const b = cache.resolve()
+  // A macrotask turn lets both calls reach their first await. `Promise.resolve()`
+  // alone is not enough: `#resolve` awaits the reader, so the second call has to
+  // get past its own synchronous prologue before the count is meaningful.
+  await new Promise((r) => setImmediate(r))
+  check('a cold cache with two callers performs one read', () => {
+    if (reads !== 1) throw new Error(`reads=${reads}`)
+  })
+  release()
+  const [ra, rb] = await Promise.all([a, b])
+  check('both callers get the same credential', () => ra?.token === 'token-shared' && rb?.token === ra?.token, `${ra?.token} / ${rb?.token}`)
+  check('the read was not repeated after settling', () => {
+    if (reads !== 1) throw new Error(`reads=${reads}`)
+  })
+}
+
+// --- 13. A failed PAT exchange cannot resurrect the rejected token ---
+{
+  // Fault: the PAT branch cleared the "do not fall back" flag before the
+  // exchange completed, so a failed exchange left the refused app token
+  // servable again on the next resolve.
+  const app = reader(usable('token-app-refused'))
+  let exchangeAttempts = 0
+  const cache = new CredentialCache({
+    loadApp: app.load,
+    loadEnv: async () => ({ source: 'env-pat', token: 'raw-pat' }),
+    exchangePat: async () => {
+      exchangeAttempts += 1
+      throw new Error('token service down')
+    },
+  })
+
+  await cache.resolve()              // caches the app credential
+  cache.invalidate({ rejected: true })
+  app.mode = 'undefined'             // desktop copy gone; only the PAT remains
+  let firstError
+  try {
+    await cache.resolve()            // exchange throws
+  } catch (error) {
+    firstError = error
+  }
+  check('a failed exchange surfaces its error', firstError !== undefined, 'no error propagated')
+
+  // The exchange keeps failing, so this attempt throws too. What matters is
+  // that the refused app token is never handed back as a fallback.
+  let after
+  try {
+    after = await cache.resolve()
+  } catch {
+    after = undefined
+  }
+  check('the refused app token is not served after a failed exchange', after?.token !== 'token-app-refused', after?.token)
+  check('the exchange is retried rather than skipped', () => exchangeAttempts >= 1, `attempts=${exchangeAttempts}`)
+}
+
+// --- 14. A successfully exchanged PAT replaces the refused credential ---
+{
+  const app = reader(usable('token-app-old'))
+  const cache = new CredentialCache({
+    loadApp: app.load,
+    loadEnv: async () => ({ source: 'env-pat', token: 'raw-pat' }),
+    exchangePat: async () => ({ token: 'exchanged-token', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 }),
+  })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true })
+  app.mode = 'undefined'
+  const after = await cache.resolve()
+
+  check('a successful exchange replaces the refused credential', after?.token === 'exchanged-token', after?.token)
 }
 
 if (failures.length > 0) {
