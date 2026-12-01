@@ -83,9 +83,10 @@ class RegionRuntime {
       resolveAlwaysThinking: (id) => this.entryFor(id)?.alwaysThinking === true,
       resolveEnabledIds: () => [],
       // The shim calls this only after the upstream rejected the credential
-      // (`sign-in-expired`), so the next resolve must not fall back to it.
+      // (`sign-in-expired`), passing the token that request actually used — which
+      // may no longer be the cached one if the account was switched mid-flight.
       // Catalog refreshes use the soft form below instead.
-      invalidateCredential: () => this.credentials.invalidate({ rejected: true }),
+      invalidateCredential: (token) => this.credentials.invalidate({ rejected: true, token }),
       logger: this.logger,
       // Lets a request refresh the directory, mirroring what the Pi port does
       // from `auth.apiKey.resolve()`. TTL-gated inside `refreshCatalog`.

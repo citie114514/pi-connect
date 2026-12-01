@@ -213,12 +213,28 @@ export class CredentialCache {
    * soft invalidation cannot overwrite it, and it cannot be consumed by an
    * unrelated resolve.
    *
+   * `token` must name the credential the failed request actually used. A
+   * request can outlive an account switch: account A's turn is still in the
+   * air while a catalog refresh has already cached account B. Without the
+   * argument, A's late `sign-in-expired` would mark whatever is cached *now* —
+   * B — as refused, and the valid account would be signed out until its token
+   * changed. So the mark is applied only when the named token is the cached
+   * one.
+   *
    * @param options.rejected - `true` when the upstream rejected this credential.
+   * @param options.token - the token that request used; required to mark a rejection.
    */
-  invalidate({ rejected = false } = {}) {
+  invalidate({ rejected = false, token } = {}) {
     this.needsReread = true
-    if (rejected && this.cached !== undefined) {
-      this.rejectedToken = this.cached.token
+    if (!rejected) return
+    // The rejected request may belong to a credential we no longer hold. Mark
+    // the named token itself so the answer stays correct even if it is only
+    // re-read later, but never claim the *current* cache is bad on its behalf.
+    if (typeof token === 'string' && token !== '') {
+      this.rejectedToken = token
+      return
     }
+    // No token supplied (an older caller): fall back to whatever is cached.
+    if (this.cached !== undefined) this.rejectedToken = this.cached.token
   }
 }

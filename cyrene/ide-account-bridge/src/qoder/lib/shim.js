@@ -116,7 +116,7 @@ function readBody(req) {
  * @param options.resolveEnabledIds - `() => string[]`, the models the user has
  *   enabled for this region. Read per request so a change in settings reaches
  *   the picker on the next listing without restarting anything.
- * @param options.invalidateCredential - optional `() => void`, called when the
+ * @param options.invalidateCredential - optional `(token) => void`, called with the
  *   upstream rejects a request with a sign-in failure; the next
  *   `resolveCredential` re-reads the app's store so a fresh sign-in is
  *   picked up without a DSH restart.
@@ -355,7 +355,7 @@ export function createQoderShim(options) {
       // when the upstream classifies the failure as sign-in-expired.
       const signInStale = isStaleCredentialError(error)
       if (signInStale) {
-        invalidateCredential?.()
+        invalidateCredential?.(credential.token)
       }
       if (error?.retryable === true) {
         // The queue hint travels as a header as well as in the body. This is
@@ -465,7 +465,7 @@ export function createQoderShim(options) {
       // picked up without a DSH restart. The error carries `signInExpired`
       // when the upstream classifies the failure as sign-in-expired.
       if (isStaleCredentialError(error)) {
-        invalidateCredential?.()
+        invalidateCredential?.(credential.token)
       }
 
       if (retryable) {

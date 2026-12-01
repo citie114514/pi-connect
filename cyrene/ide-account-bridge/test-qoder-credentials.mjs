@@ -20,17 +20,25 @@ let passed = 0
 const failures = []
 
 function check(name, condition, detail) {
-  // Callers pass either a boolean or a thunk. A thunk is what lets an assertion
-  // throw (so a bad comparison reports the actual value) — and a thunk that
-  // returns normally has passed, even though its return value is undefined.
-  // Accepting only a boolean made every thunk truthy and every assertion pass.
+  // Callers pass either a boolean, a thunk returning a boolean, or a thunk that
+  // signals failure by throwing. All three must be supported: a truthy function
+  // object made every thunk pass, and treating "did not throw" as success made
+  // every `() => a === b` pass regardless of the comparison.
   if (typeof condition === 'function') {
+    let returned
     try {
-      condition()
-      passed += 1
+      returned = condition()
     } catch (error) {
       failures.push(`${name} — ${error.message}`)
+      return
     }
+    // A thunk that returns nothing is an assertion-by-throw: reaching here means
+    // it passed. One that returns a value is a comparison: judge the value.
+    if (returned === undefined || returned) {
+      passed += 1
+      return
+    }
+    failures.push(`${name}${detail === undefined ? '' : ` — ${detail}`}`)
     return
   }
   if (condition) {
@@ -376,6 +384,60 @@ const noEnv = async () => undefined
 
   check('a refused PAT is not served again', result === undefined, result?.token)
   check('a refused PAT is not re-exchanged', () => attempts === 1, `attempts=${attempts}`)
+}
+
+// --- 18. A late rejection for the OLD account must not sign out the new one ---
+{
+  // Account A's turn is still in the air when a catalog refresh caches B.
+  // A's `sign-in-expired` arrives afterwards and names A's token.
+  const app = reader(usable('token-a'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()                 // caches A
+  const tokenUsedByRequest = 'token-a'  // what the in-flight request carried
+
+  // Account switch: the store now holds B.
+  app.value = usable('token-b')
+  cache.invalidate()                    // catalog refresh notices the switch
+  const afterSwitch = await cache.resolve()
+  check('the switched account is picked up', afterSwitch?.token === 'token-b', afterSwitch?.token)
+
+  // A's rejection arrives late, naming A.
+  cache.invalidate({ rejected: true, token: tokenUsedByRequest })
+  const afterLateRejection = await cache.resolve()
+
+  check(
+    'a late rejection for the old account does not sign out the new one',
+    () => afterLateRejection?.token === 'token-b',
+    afterLateRejection?.token,
+  )
+}
+
+// --- 19. A late rejection still refuses its own token if it comes back ---
+{
+  const app = reader(usable('token-a'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true, token: 'token-a' })
+  // The store still holds A (no switch happened): it must stay refused.
+  const result = await cache.resolve()
+  check('a rejection naming the cached token still refuses it', result === undefined, result?.token)
+}
+
+// --- 20. An explicit token wins over whatever happens to be cached ---
+{
+  const app = reader(usable('token-current'))
+  const cache = new CredentialCache({ loadApp: app.load, loadEnv: noEnv })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true, token: 'token-some-other-request' })
+  const result = await cache.resolve()
+  check(
+    'an unrelated rejected token does not sign out the cached credential',
+    () => result?.token === 'token-current',
+    result?.token,
+  )
 }
 
 if (failures.length > 0) {
