@@ -440,6 +440,60 @@ const noEnv = async () => undefined
   )
 }
 
+// --- 21. A failed PAT exchange falls back to a still-usable cached token ---
+{
+  // The token service is down, but the exchanged token already in hand has not
+  // expired and was never refused. Failing the request would turn a token-service
+  // outage into a 401 for a credential that still works.
+  const app = reader(undefined)
+  const cache = new CredentialCache({
+    loadApp: app.load,
+    loadEnv: async () => ({ source: 'env-pat', token: 'raw-pat' }),
+    exchangePat: async () => ({ token: 'exchanged-live', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 }),
+  })
+
+  const first = await cache.resolve()
+  check('the first exchange succeeds', first?.token === 'exchanged-live', first?.token)
+
+  // A soft refresh now runs while the token service is down.
+  cache.exchangePat = async () => { throw new Error('token service down') }
+  cache.invalidate()
+  let after
+  let threw
+  try {
+    after = await cache.resolve()
+  } catch (error) {
+    threw = error
+  }
+
+  check('a failed exchange does not throw when a cached token is usable', threw === undefined, threw?.message)
+  check('a failed exchange keeps the still-usable cached token', after?.token === 'exchanged-live', after?.token)
+}
+
+// --- 22. A failed exchange does not resurrect a refused cached token ---
+{
+  const app = reader(undefined)
+  const cache = new CredentialCache({
+    loadApp: app.load,
+    loadEnv: async () => ({ source: 'env-pat', token: 'raw-pat' }),
+    exchangePat: async () => ({ token: 'exchanged-bad', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 }),
+  })
+
+  await cache.resolve()
+  cache.invalidate({ rejected: true, token: 'exchanged-bad' })
+  cache.exchangePat = async () => { throw new Error('token service down') }
+
+  let threw
+  let result
+  try {
+    result = await cache.resolve()
+  } catch (error) {
+    threw = error
+  }
+  check('a refused cached token is not used as exchange fallback', result === undefined, result?.token)
+  check('the failure surfaces when no fallback is usable', threw !== undefined, 'no error propagated')
+}
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} failure(s):`)
   for (const failure of failures) console.error(`  ✗ ${failure}`)

@@ -178,11 +178,18 @@ export class CredentialCache {
         return credential
       }
       this.exchanges += 1
-      // `cached` is only replaced once the exchange actually succeeded. A throw
-      // here leaves the previous (possibly refused) credential in place, and
-      // `#isReusable` keeps refusing it — so a failed exchange can never
-      // resurrect the rejected token.
-      const exchanged = await this.exchangePat(credential)
+      // A failed exchange is a failure of the *token service*, not of the
+      // credential already in hand. Falling back to a still-reusable cached
+      // token keeps a transient outage from turning into a 401 — the same
+      // reasoning as a failed file read. A cached token the upstream refused is
+      // still excluded, because `#isReusable` checks `rejectedToken`.
+      let exchanged
+      try {
+        exchanged = await this.exchangePat(credential)
+      } catch (error) {
+        if (this.#isReusable(this.cached)) return this.cached
+        throw error
+      }
       this.cached = {
         ...credential,
         token: exchanged.token,
