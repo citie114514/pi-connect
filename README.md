@@ -72,15 +72,15 @@ pi-connect/                            (仓库根：npm workspaces)
 │  ├─ README.md           包说明（薄适配层设计、锁与数据目录、Bun 传输）
 │  ├─ THIRD_PARTY_NOTICES.md  上游 MIT 归属
 │  └─ test-ourfreemodel.cjs   离线回归（29 项断言，不出网）
-├─ cyrene/ide-account-bridge/    昔涟（Cyrene）宿主版（见下方说明）
-│  ├─ src/entry.js         插件入口：register / unregister / open，IPC + 三个 Agent 工具
-│  ├─ src/endpoints.js     回环端点持久化（端口 + bearer token，跨重启稳定）
-│  ├─ src/qoder/、src/trae/  区域运行时 + 协议模块（与 Pi 版共用协议层）
-│  ├─ panel/               配置面板（端点 / 模型 / 额度 / 签到按钮）
-│  ├─ README.md           源码说明 + 使用方法（构建、安装、模型档案、工具）
-│  └─ smoke-test.cjs / test-*.cjs   Mock Context 冒烟与回归测试
 └─ dist/                  npm pack 产物（.tgz，已 gitignore）
 ```
+
+> **昔涟（Cyrene）宿主版已拆分为独立仓库**：
+> <https://github.com/citie114514/cyrene-ide-account-bridge>
+>
+> Cyrene 与 Pi 是两个不同的宿主平台——插件代码（宿主适配、面板、工具声明）与 Pi 的
+> provider 注册逻辑没有共享价值，放在同一个仓库里只会让两边的发布与版本管理互相牵制。
+> 拆出后两边各自演进，协议层（`qoder/lib`、`trae/lib`）是独立副本，需要时手动同步。
 
 ### trae-core.js 的提取方式
 
@@ -223,13 +223,14 @@ pi --provider trae --model DeepSeek-V4-Flash-Official --print "你好"
 
 ### 昔涟（Cyrene）宿主
 
-昔涟版不打 npm 包，而是把 `cyrene/ide-account-bridge` 打成插件目录 / ZIP 导入：安装并启用插件
-→ 面板上复制每个区域的 **Base URL + token** → 在 Cyrene「设置 → 模型 → 新增模型档案」里填成
-OpenAI 兼容档案（`contextWindowTokens` 手填）。
+昔涟版**已拆分为独立仓库**：<https://github.com/citie114514/cyrene-ide-account-bridge>
+
+它不打 npm 包，而是把插件目录打成 ZIP 导入 Cyrene：安装并启用插件 → 面板上复制每个
+区域的 **Base URL + token** → 在 Cyrene「设置 → 模型 → 新增模型档案」里填成 OpenAI
+兼容档案（`contextWindowTokens` 手填）。
 
 完整用法（安装与启用、模型档案字段、面板按钮、Agent 工具、端口与 token 为何跨重启稳定）
-见 **`cyrene/ide-account-bridge/README.md` 的「使用方法」一节**；随插件分发的用户版说明是
-打包产物里的 `dist/README.md`（另含网络访问 / 文件读写 / 子进程 / 风险披露）。
+见该仓库的 README。
 
 ## 验证结果（2026-09-28）
 
@@ -251,7 +252,7 @@ OpenAI 兼容档案（`contextWindowTokens` 手填）。
   | --- | --- | --- | --- |
   | Pi（本仓库两个包） | 扩展广告的 `contextWindow` | **上游真正公布的最大档**：Qoder 取 `contextOptions` 最大（200K/400K/1M），Trae 公布 Max 时取 `maxContextWindow`，未公布的模型保持 dev | 无 UI，写在 `index.js` 里 |
   | DSH（上游插件，非本仓库） | 插件设置卡片 | 保守：Qoder `useMaximumContextWindow` 默认关 = 200K；Trae 每模型「DSH 上下文预算」默认 dev（200K/256K） | 卡片里可切到 400K/1M —— Qoder 是开关，Trae 是每模型的 dev/Max 单选（无 `maxContextWindow` 的模型 Max 置灰） |
-  | 昔涟 Cyrene（`cyrene/ide-account-bridge`） | 用户在模型档案里手填 `contextWindowTokens` | 手填值（宿主给的默认是 256K） | 直接改档案即可，插件不参与 |
+  | 昔涟 Cyrene（独立仓库 cyrene-ide-account-bridge） | 用户在模型档案里手填 `contextWindowTokens` | 手填值（宿主给的默认是 256K） | 直接改档案即可，插件不参与 |
 
   Pi 端原本继承 DSH 的保守默认，但设置卡片没移植、偏好源恒为空（`preferMaximumContext({})` 永远
   false），于是所有模型被钉在目录的 200K / 256K dev 窗口**且无处可改** —— 这才是本仓库要修的那个
