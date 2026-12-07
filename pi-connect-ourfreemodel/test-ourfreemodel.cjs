@@ -487,6 +487,59 @@ function fakeInstall({ version = "2.7.2", withStandalone = true } = {}) {
 
   rmSync(root, { recursive: true, force: true });
 
+  // --- 15. Stale lock handling ---
+  await test("a lock owned by a dead pid is removed", async () => {
+    const { clearStaleLock } = service.__internals;
+    const dir = mkdtempSync(join(tmpdir(), "ofm-lock-"));
+    try {
+      // A pid that cannot exist: process.kill throws ESRCH for it.
+      const deadPid = 0x7ffffff;
+      writeFileSync(join(dir, "service.lock"), JSON.stringify({ pid: deadPid, token: "t" }), "utf8");
+      const removed = clearStaleLock(dir, { warn: () => {} });
+      assert.strictEqual(removed, true, "a dead owner's lock should be removed");
+      assert.strictEqual(existsSync(join(dir, "service.lock")), false, "the lock file should be gone");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test("a lock owned by a live pid is left alone", async () => {
+    const { clearStaleLock } = service.__internals;
+    const dir = mkdtempSync(join(tmpdir(), "ofm-lock-"));
+    try {
+      // This process is certainly alive.
+      writeFileSync(join(dir, "service.lock"), JSON.stringify({ pid: process.pid, token: "t" }), "utf8");
+      const removed = clearStaleLock(dir, { warn: () => {} });
+      assert.strictEqual(removed, false, "a live owner's lock must not be removed");
+      assert.strictEqual(existsSync(join(dir, "service.lock")), true, "the lock file should still be there");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test("an unreadable lock is not treated as stale", async () => {
+    const { clearStaleLock } = service.__internals;
+    const dir = mkdtempSync(join(tmpdir(), "ofm-lock-"));
+    try {
+      writeFileSync(join(dir, "service.lock"), "not json", "utf8");
+      const removed = clearStaleLock(dir, { warn: () => {} });
+      assert.strictEqual(removed, false, "an unparseable lock must not be removed");
+      assert.strictEqual(existsSync(join(dir, "service.lock")), true, "the lock file should still be there");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test("a missing lock is a no-op", async () => {
+    const { clearStaleLock } = service.__internals;
+    const dir = mkdtempSync(join(tmpdir(), "ofm-lock-"));
+    try {
+      assert.strictEqual(clearStaleLock(dir, { warn: () => {} }), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   if (failures.length > 0) {
     console.error(`\n${failures.length} failure(s):`);
     for (const failure of failures) console.error(`  ✗ ${failure}`);

@@ -23,7 +23,7 @@
  * @module pi-connect-ourfreemodel/service
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -209,6 +209,61 @@ function isLockContention(error) {
   return typeof error?.message === "string" && error.message.includes("数据目录已被服务占用");
 }
 
+/** Whether a pid belongs to a live process on this machine. */
+function processIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists but belongs to another user; ESRCH means
+    // it is gone. Only the latter may be treated as stale.
+    return error?.code === "EPERM";
+  }
+}
+
+/**
+ * Remove a lock file whose owning process no longer exists.
+ *
+ * The service writes `{pid, token}` to `service.lock` and refuses to start if
+ * the file is present. That is correct while the owner lives, but a process
+ * that is killed (crash, force-quit, a parent that takes the tree down with it)
+ * leaves the file behind, and every later start then reports "another instance
+ * is using this directory" — with no instance to close. That failure is
+ * indistinguishable from real contention in the message the user sees, and the
+ * only way out was deleting the file by hand.
+ *
+ * So: read the pid, and if that process is gone, unlink the file and let the
+ * caller retry once. Anything we cannot positively identify as stale is left
+ * alone — a lock we misjudge is worse than one we leave in place.
+ *
+ * @returns `true` when a stale lock was removed.
+ */
+export function clearStaleLock(dataDir, logger) {
+  const path = join(dataDir, "service.lock");
+  let raw;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    return false;
+  }
+  let pid;
+  try {
+    pid = Number(JSON.parse(raw)?.pid);
+  } catch {
+    // An unreadable lock is not evidence of a dead owner; leave it.
+    return false;
+  }
+  if (processIsAlive(pid)) return false;
+  try {
+    unlinkSync(path);
+    logger?.warn?.(`ourfreemodel: 清理了陈旧的锁文件（pid ${pid} 已不存在）`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Read the bearer key out of the service's own settings file. */
 export function readServiceKey(dataDir) {
   const path = join(dataDir, "settings.json");
@@ -289,8 +344,8 @@ export class OurFreeModelService {
       return undefined;
     }
     let service;
-    try {
-      service = await module.startStandalone({
+    const startOnce = () =>
+      module.startStandalone({
         dataDir,
         host: "127.0.0.1",
         // Port 0: the OS picks one. A fixed port would collide with the user's
@@ -307,21 +362,36 @@ export class OurFreeModelService {
           debug: () => {},
         },
       });
+    try {
+      service = await startOnce();
     } catch (error) {
-      // Two different problems, two different remedies. A locked data dir means
-      // another instance already owns the account pool — the user can close it,
-      // or point Pi at its own directory with PI_OURFREEMODEL_DATA_DIR. Anything
-      // else is a genuine start failure. Reporting both as "could not start"
-      // would leave the user guessing at the one case they can actually fix.
-      if (isLockContention(error)) {
-        this.lastFailure =
-          `另一个 Our Free Model 实例正在使用数据目录 ${dataDir}（独立服务与 Pi 不能同时占用同一个目录）。` +
-          `关掉那个实例，或设置 PI_OURFREEMODEL_DATA_DIR 指向另一个目录。`;
-      } else {
-        this.lastFailure = `could not start the service: ${error.message}`;
+      // A lock left behind by a process that has since died is not contention —
+      // there is nothing for the user to close. Clear it and try once more.
+      if (isLockContention(error) && clearStaleLock(dataDir, this.logger)) {
+        try {
+          service = await startOnce();
+        } catch (retryError) {
+          service = undefined;
+          error = retryError;
+        }
       }
-      this.logger?.warn?.(`ourfreemodel: ${this.lastFailure}`);
-      return undefined;
+      if (service === undefined) {
+        // Two different problems, two different remedies. A locked data dir
+        // means another instance already owns the account pool — the user can
+        // close it, or point Pi at its own directory with
+        // PI_OURFREEMODEL_DATA_DIR. Anything else is a genuine start failure.
+        // Reporting both as "could not start" would leave the user guessing at
+        // the one case they can actually fix.
+        if (isLockContention(error)) {
+          this.lastFailure =
+            `另一个 Our Free Model 实例正在使用数据目录 ${dataDir}（独立服务与 Pi 不能同时占用同一个目录）。` +
+            `关掉那个实例，或设置 PI_OURFREEMODEL_DATA_DIR 指向另一个目录。`;
+        } else {
+          this.lastFailure = `could not start the service: ${error.message}`;
+        }
+        this.logger?.warn?.(`ourfreemodel: ${this.lastFailure}`);
+        return undefined;
+      }
     }
     this.handle = service;
     // The key is written to settings.json during start, so reading it now is
@@ -399,4 +469,4 @@ export function isOurFreeModelInstalled(env = process.env, home = homedir()) {
  * `applyTransportDefault` mutates an env object, and testing it against the real
  * `process.env` would leak a transport choice into the rest of the run.
  */
-export const __internals = { applyTransportDefault, candidateRoots };
+export const __internals = { applyTransportDefault, candidateRoots, clearStaleLock, processIsAlive };
