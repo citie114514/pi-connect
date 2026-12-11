@@ -110,6 +110,13 @@ pi --provider trae --model DeepSeek-V4-Flash-Official --print "你好"
      且因为不带 `reasoningEfforts` 被当成非推理模型（`--list-models` 的 thinking 列显示 `no`）。
 - 模型描述符广告 `maxTokens`：Pi 的 `--list-models` 不做 undefined 保护，而该字段只约束
   思考预算（请求上限走 `options.maxTokens`），因此不会截断回复。
+- **SOLO 回退名单与 merge 骨架同口径。** 远程目录整体不可用时，SOLO 名单直接成为模型清单。
+  这条路径此前不过滤 `search_agent_*` / `paygo` 内部条目（merge 骨架路径本来就不含它们），
+  也不带 `reasoningEfforts`，于是回退期间会把内部 agent 模型暴露给用户、思考档位整列消失。
+  现在与 `mergeTraeModelSources` 一致：过滤内部条目并补上档位映射。
+- **显式刷新不被在途发现吞掉。** `refreshModels` 传 `force` 时若正有一趟发现未落地，
+  旧实现直接 join 它并返回其（可能陈旧的）结果，等于用户点「刷新」没刷。现在先等这趟落地、
+  再另起一趟；普通请求仍照旧 join，不重复拉取。
 
 ## 构建
 

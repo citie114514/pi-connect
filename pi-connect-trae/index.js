@@ -47,6 +47,19 @@ import { registerTraeCommands } from "./commands.js";
 /** Every region, matching the DSH bundle's card tab order. */
 const REGION_KEYS = ["cn", "ai"];
 
+/**
+ * Trae's thinking levels ↔ wire values, mirroring `TRAE_REASONING_WIRE` in the
+ * protocol core. Duplicated here because the core is a generated artefact and
+ * does not export it; keep the two in sync.
+ */
+const TRAE_REASONING_WIRE = {
+  minimal: "minimal",
+  low: "light",
+  medium: "medium",
+  high: "high",
+  xhigh: "extra_high",
+};
+
 /** How long a discovered Trae model directory stays fresh before rediscovery. */
 const CATALOG_TTL_MS = 30 * 60 * 1000;
 
@@ -57,6 +70,16 @@ const CATALOG_TTL_MS = 30 * 60 * 1000;
  * struggling upstream. Matches the Qoder plugin's `CATALOG_RETRY_AFTER_FAILURE_MS`.
  */
 const CATALOG_RETRY_AFTER_FAILURE_MS = 60 * 1000;
+
+/**
+ * Whether a discovered model is Trae's own internal agent entry rather than
+ * something a user can chat with. Matched on the wire id only — the display
+ * name is user-facing text and may legitimately contain these words.
+ */
+function isAgentInternalModel(model) {
+  const id = typeof model?.id === "string" ? model.id.trim().toLowerCase() : "";
+  return id.startsWith("search_agent_") || id.includes("paygo");
+}
 
 /** Where the plugin-owned refreshed credential copies live inside the Pi agent dir. */
 function piOwnDir() {
@@ -274,12 +297,31 @@ class RegionStack {
    * first success, and a failure resets the cache so the next request retries.
    */
   async ensureReady({ rediscover = false, signal } = {}) {
+    // Claim the discovery slot *before* the `ensureShim()` await. Starting it
+    // afterwards leaves a window in which a concurrent caller sees
+    // `modelsPending === undefined` and starts a second discovery — the exact
+    // duplicate-fetch race the single-flight slot exists to prevent.
+    const needsDiscovery = (this.modelsReady === false || rediscover) && this.modelsPending === undefined;
+    if (needsDiscovery) {
+      this.modelsPending = this.runDiscovery(signal);
+    }
     const shim = await this.ensureShim();
-    // One discovery at a time: a caller arriving mid-flight joins the run
-    // already in progress, so only one result ever lands.
-    if ((this.modelsReady === false || rediscover) && this.modelsPending === undefined) {
-      const flight = this.discoverModels(signal)
-        .then((outcome) => {
+    if (this.modelsPending !== undefined) await this.modelsPending;
+    return shim;
+  }
+
+  /** One discovery flight; owns the `modelsPending` slot. */
+  runDiscovery(signal) {
+    // Release the slot inside the same tick that produces the result, not in a
+    // trailing `.finally`. A `.finally` handler runs only after the promise it
+    // returns has settled, so a forced caller awaiting the flight could still
+    // observe the stale slot and mistake it for a new run.
+    const settle = (result) => {
+      if (this.modelsPending === flight) this.modelsPending = undefined;
+      return result;
+    };
+    const flight = this.discoverModels(signal)
+      .then((outcome) => {
           // Nothing usable came back. Record it so the backoff applies, but do
           // not discard what is already being served: `discoverModels` leaves
           // the previous catalog and wire map untouched on this path.
@@ -289,7 +331,7 @@ class RegionStack {
               `trae: model directory unavailable for ${this.region}; keeping the previous directory`,
               outcome.failures,
             );
-            return false;
+            return settle(false);
           }
           // Only a full, non-empty answer advances the clock. A partial one is
           // still applied (those models are callable), but the next request
@@ -306,21 +348,14 @@ class RegionStack {
               outcome.failures,
             );
           }
-          return true;
+          return settle(true);
         })
         .catch((error) => {
           this.logger?.warn?.(`trae: model directory discovery failed for ${this.region}`, error);
           this.modelsFailedAt = Date.now();
-          return false;
-        })
-        .finally(() => {
-          // Only the flight that still owns the slot may release it.
-          if (this.modelsPending === flight) this.modelsPending = undefined;
+          return settle(false);
         });
-      this.modelsPending = flight;
-    }
-    if (this.modelsPending !== undefined) await this.modelsPending;
-    return shim;
+    return flight;
   }
 
   /**
@@ -359,9 +394,22 @@ class RegionStack {
    * and the next call retries.
    */
   async refreshCatalog({ force = false, signal } = {}) {
-    // A run already in the air has not landed yet; join it rather than being
-    // told "already fresh" or starting a second fetch.
-    if (this.modelsPending !== undefined) return this.modelsPending;
+    if (this.modelsPending !== undefined) {
+      // A caller arriving mid-flight normally joins it — it is already asking
+      // upstream. A *forced* caller is the explicit refresh and expects fresh
+      // data, so it must not inherit the stale result: wait for the run to
+      // settle, then start one more below.
+      const inflight = this.modelsPending;
+      if (!force) return inflight;
+      try {
+        await inflight;
+      } catch {
+        // The forced path retries regardless of how the joined run ended.
+      }
+      if (this.modelsPending !== undefined && this.modelsPending !== inflight) {
+        return this.modelsPending;
+      }
+    }
     if (!force && this.modelsReady && Date.now() - this.modelsDiscoveredAt < CATALOG_TTL_MS) return null;
     // A discovery just failed; the last good directory serves the request, so
     // do not hammer the upstream on every request. A forced refresh (the
@@ -445,7 +493,13 @@ class RegionStack {
     const merged = mergeTraeModelSources(remoteResult.models, soloResult.models);
     if (merged.length === 0 && soloResult.models.length > 0) {
       failures.push("remote: unavailable; serving the SOLO roster without the remote skeleton");
-      for (const model of soloResult.models) {
+      const publicSoloModels = soloResult.models.filter((model) => !isAgentInternalModel(model));
+      if (publicSoloModels.length < soloResult.models.length) {
+        failures.push(
+          `remote: dropped ${soloResult.models.length - publicSoloModels.length} agent-internal model(s) from the fallback roster`,
+        );
+      }
+      for (const model of publicSoloModels) {
         merged.push({
           id: model.id,
           name: model.name,
@@ -453,7 +507,17 @@ class RegionStack {
           ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
           ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
           ...(model.creditMultiplier === undefined ? {} : { creditMultiplier: model.creditMultiplier }),
-          ...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
+          // Mirror `mergeTraeModelSources`: without `reasoningEfforts` the
+          // provider descriptor reports `reasoning: false`, so every thinking
+          // level silently disappears from the model picker.
+          ...(model.reasoning === undefined
+            ? {}
+            : {
+                reasoning: model.reasoning,
+                reasoningEfforts: Object.fromEntries(
+                  model.reasoning.supported.map((effort) => [effort, TRAE_REASONING_WIRE[effort] ?? effort]),
+                ),
+              }),
           ...(model.id === "" ? {} : { wireConfigName: model.id }),
           ...(model.function === undefined ? {} : { wireFunction: model.function }),
         });
